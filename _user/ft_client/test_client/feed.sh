@@ -12,7 +12,9 @@ STRATEGY=/home/runner/user_data/strategies/fibbo.json
 EDGEFILE=user_data/config_examples/config_edge.example.json
 CONFIG=user_data/config_examples/config_exchange.example.json
 PAIRFILE=user_data/config_examples/config_pairlist.example.json
+HYPEROPT_PARAM=user_data/config_examples/config_params.example.json
 HYPERPY=/home/runner/venv/lib/python3.11/site-packages/freqtrade/optimize/hyperopt_tools.py
+DEFAULT_BRANCH=$(curl -s -H "Authorization: token $GH_TOKEN" https://api.github.com/repos/$REMOTE_REPO | jq -r .default_branch)
 
 # Define the backtesting duration (in days)
 BACKTESTING_DURATION=2  # Adjust as per your strategy
@@ -60,7 +62,27 @@ hyperopt() {
       hyperopt_loss=$(echo "$pipeline" | jq -r '.hyperopt_loss')
     done
 
-    echo -e "\n$hr\nID: $id 👉 Running $losses | Spaces: $spaces | Days: $days | Epochs: $epochs\n$hr"
+    # Trigger the workflow_dispatch
+    curl -s -X POST \
+      -H "Authorization: token $GH_TOKEN" \
+      -H "Accept: application/vnd.github.v3+json" \
+      -d "$(jq -n \
+        --arg space "$spaces" \
+        --arg loss "$hyperopt_loss" \
+        --arg ref "$DEFAULT_BRANCH" \
+        --argfile p "$HYPEROPT_PARAM" \
+        '{ref: $ref, inputs: {
+          matrix_json: (
+            {
+              loss: $loss,
+              space: $space,
+              params: ($p[$space] | keys)
+            } | @json
+          )
+        }}')" \
+      https://api.github.com/repos/$REMOTE_REPO/actions/workflows/matrix.yml/dispatches
+ 
+    echo -e "\n$hr\nID: $id 👉 Running $hyperopt_loss\nSpaces: $spaces | Days: $days | Epochs: $epochs\n$hr"
     freqtrade hyperopt --fee=$FEE --timerange ${start_date}-${end_date} --epochs ${epochs} -j 4 \
       --spaces ${spaces} --ignore-missing-spaces --hyperopt-loss ${hyperopt_loss} \
       --enable-protections --analyze-per-epoch  --random-state ${id} \
@@ -84,71 +106,74 @@ hyperopt() {
         -H "X-GitHub-Api-Version: 2022-11-28" \
          https://api.github.com/repos/$TARGET_REPOSITORY/actions/variables/PARAMS_JSON \
         -d "$(jq -n '{name:"PARAMS_JSON", value:$value}' --arg value "$(cat "$STRATEGY")")"
-
-      curl -s -X POST \
-        -H "Authorization: Bearer ${BEARER}" \
-        -H "Content-Type: application/json" \
-          https://us-central1-feedmapping.cloudfunctions.net/function \
-        --data @${STRATEGY} | jq '.'
     fi
   done
 }
 
 calculate_score() {
-
-  # Unzip the latest backtest result file
   local dir="/home/runner/user_data/backtest_results"
-  local latest_zip=$(ls -t "$dir/backtest-result-"*.zip | head -n 1)
+  local latest_zip=$(ls -t "$dir/backtest-result-"*.zip 2>/dev/null | head -n 1)
   if [[ -z "$latest_zip" ]]; then
-     echo "No ZIP file found in $dir"
-      return 1
+    echo "No ZIP file found in $dir"
+    return 1
   fi
-  unzip -q "$latest_zip" -d "$dir"  # -q for quiet mode
+  unzip -q "$latest_zip" -d "$dir"
 
-  # Find the latest JSON file (excluding .meta.json)
   local json_file=$(ls -t "$dir/backtest-result-"*.json | grep -v '.meta.json' | head -n 1)
   if [[ -z "$json_file" ]]; then
     echo "No JSON file found in $dir"
     return 1
   fi
 
-  # Extract JSON data for the given strategy key
   local json_data=$(jq ".strategy_comparison[] | select(.key==\"fibbo\")" "$json_file")
   if [[ -z "$json_data" ]]; then
-    echo "No data found for key: $key"
+    echo "No data found for key: fibbo"
     return 1
   else
     echo "$json_data" | jq .
-    rm -rf $dir/*
+    rm -rf "$dir"/*
   fi
 
-  # Extract values
   local winrate=$(echo "$json_data" | jq -r '.winrate')
+  local profit_mean_pct=$(echo "$json_data" | jq -r '.profit_mean_pct')
   local profit_total_pct=$(echo "$json_data" | jq -r '.profit_total_pct')
-  local profit_sum=$(echo "$json_data" | jq -r '.profit_sum')
-  local profit_total=$(echo "$json_data" | jq -r '.profit_total')
   local max_drawdown_account=$(echo "$json_data" | jq -r '.max_drawdown_account')
-  local trade_count=$(echo "$json_data" | jq -r '.trades')
+  local trades=$(echo "$json_data" | jq -r '.trades')
 
-  # Prevent division by zero in profit factor calculation
-  if (( $(echo "$profit_sum == $profit_total" | bc -l) )); then
-    profit_factor=1
-  else
-    profit_factor=$(echo "scale=4; $profit_sum / ($profit_sum - $profit_total)" | bc)
+  # Sanity check
+  if [[ -z "$winrate" || -z "$profit_mean_pct" || -z "$profit_total_pct" || -z "$max_drawdown_account" || -z "$trades" ]]; then
+    echo "Missing one or more required values."
+    return 1
   fi
 
-  # Adjusted Winrate (subtracting drawdown)
-  adjusted_winrate=$(echo "scale=4; $winrate - $max_drawdown_account" | bc)
+  # Cap values
+  profit_mean_pct=$(echo "$profit_mean_pct > 0.25" | bc -l) && [[ "$profit_mean_pct" -eq 1 ]] && profit_mean_pct=0.25
+  local winrate_score=$(echo "$winrate * 25" | bc -l)
+  local profit_per_trade_score=$(echo "$profit_mean_pct * 100" | bc -l)
+  if (( $(echo "$profit_per_trade_score > 25" | bc -l) )); then
+    profit_per_trade_score=25
+  fi
+  local profit_total_score=$(echo "$profit_total_pct / 2" | bc -l)
 
-  # Score Calculation
-  winrate_score=$(echo "scale=4; $winrate * 100 * 0.3" | bc)
-  profit_total_score=$(echo "scale=4; $profit_total_pct * 2" | bc)
-  profit_factor_score=$(echo "scale=4; ($profit_factor - 1) * 200" | bc)
-  max_drawdown_score=$(echo "scale=4; (10 - ($max_drawdown_account * 100)) * 2" | bc)
-  trade_count_score=$(echo "scale=4; ($trade_count / 200) * 10" | bc)
+  # Prevent division by zero
+  local drawdown_ratio_score
+  if (( $(echo "$max_drawdown_account == 0" | bc -l) )); then
+    drawdown_ratio_score=20
+  else
+    drawdown_ratio_score=$(echo "$profit_total_pct / ($max_drawdown_account * 100)" | bc -l)
+    if (( $(echo "$drawdown_ratio_score > 20" | bc -l) )); then
+      drawdown_ratio_score=20
+    fi
+  fi
 
-  # Total Score Calculation
-  SCORE=$(echo "scale=2; $winrate_score + $profit_total_score + $profit_factor_score + $max_drawdown_score + $trade_count_score" | bc)
+  local trade_count_score=0
+  if (( $(echo "$trades > 2000" | bc -l) )); then
+    trade_count_score=5
+  fi
+
+  # Total score
+  SCORE=$(echo "$winrate_score + $profit_per_trade_score + $profit_total_score + $drawdown_ratio_score + $trade_count_score" | bc -l)
+  SCORE=$(printf "%.2f" "$SCORE")
 }
 
 if [[ "$1" == "listing" ]]; then
@@ -196,6 +221,12 @@ else
   rm -rf /home/runner/user_data/backtest_results/*
   freqtrade backtesting --fee=$FEE --timerange="$TB" --enable-protections
 
+  # Scoring breakdown:
+  # Winrate: 25 pts
+  # Profit per trade: 25 pts
+  # Total profit: 25 pts
+  # Drawdown ratio: 20 pts
+  # Trade count bonus (capped): 5 pts
   calculate_score
   OLD_SCORE=$SCORE
   echo "SCORE: $OLD_SCORE"
